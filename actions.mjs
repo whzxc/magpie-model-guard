@@ -1,0 +1,388 @@
+import { spawnSync, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { isAbsolute } from "node:path";
+import { config, one, all, run, show, record, alias, transaction } from "./ledger.mjs";
+
+const execute = promisify(execFile);
+const cli = (bin, args, input) => {
+  if (!bin || !isAbsolute(bin)) throw Error("Missing absolute executable path");
+  const r = spawnSync(bin, args, { encoding: "utf8", input, timeout: 10000, maxBuffer: 2 ** 21 });
+  if (r.status !== 0) throw Error("Local command failed: " + args[0] + " " + args[1]);
+  return r.stdout.trim();
+};
+const accounts = () => JSON.parse(cli(config.magpie, ["accounts", "codex", "--json"]));
+export function accountStatus() {
+  return accounts()
+    .filter((row) => row.user)
+    .map((row) => {
+      const account = alias(row.user);
+      const open = all(
+        "SELECT id,verdict,quarantine FROM incidents WHERE account=? AND closed IS NULL",
+        account,
+      );
+      return {
+        label: row.user.split("@")[0].slice(0, 4) + "…",
+        account,
+        plan: row.plan,
+        enabled: row.on,
+        open,
+      };
+    });
+}
+const arc = (op, id, input) =>
+  JSON.parse(cli(config.arc, ["guard", op, ...(id ? [id] : [])], input && JSON.stringify(input)));
+const seen = (id, event) =>
+  one("SELECT seq FROM journal WHERE incident=? AND event=? LIMIT 1", id, event);
+
+function quarantine(item, remove = false) {
+  if (!item.ref || !config.manageQuarantine) return "unavailable";
+  const call = (...args) => cli(config.magpie, ["plugin", "options", config.plugin, ...args]);
+  const read = () => {
+    const raw = call();
+    return raw.startsWith("No options set.") ? {} : JSON.parse(raw);
+  };
+  const options = read();
+  if (options.observeOnly && !remove) return "observe";
+  if (options.quarantine && !Array.isArray(options.quarantine)) throw Error("Invalid quarantine");
+  const refs = new Set(options.quarantine || []);
+  if (remove) {
+    if (one("SELECT id FROM incidents WHERE closed IS NULL AND ref=? AND id<>?", item.ref, item.id))
+      return "shared";
+    refs.delete(item.ref);
+  } else refs.add(item.ref);
+  call(JSON.stringify({ ...options, quarantine: [...refs] }));
+  if ((read().quarantine || []).includes(item.ref) === remove)
+    throw Error("Quarantine readback failed");
+  return remove ? "released" : "configured";
+}
+
+function publish(item) {
+  if (!config.arc || item.released) return;
+  for (const a of all(
+    `SELECT a.*,r.at AS started FROM alerts a LEFT JOIN routes r ON r.id=a.id
+    WHERE incident=? AND coalesce(reported,'')<>?`,
+    item.id,
+    item.verdict,
+  )) {
+    const prior = show(item.id).prior;
+    const payload = {
+      id: item.id,
+      responseId: a.id.startsWith("missing-") ? "" : a.id,
+      session: a.session,
+      phase: a.phase,
+      created: a.created,
+      completed: a.completed,
+      previous: prior && new Date(prior.at).toISOString(),
+      verdict: item.verdict,
+      at: new Date(Math.min(a.started || a.at, a.at)).toISOString(),
+      hold: !a.blocked,
+    };
+    if (!payload.responseId && !payload.session) continue;
+    const response = arc("report", null, payload);
+    if (response.id !== item.id) throw Error("ARC incident mismatch");
+    run("UPDATE alerts SET reported=? WHERE id=?", item.verdict, a.id);
+    record(item.id, "arc", {
+      verdict: item.verdict,
+      responseId: a.id,
+      held: payload.hold,
+      matched: response.exposures.some((x) => x.responseId === a.id && x.thread),
+    });
+  }
+}
+
+function context(item) {
+  if (!item.account || seen(item.id, "route-context")) return;
+  const history = one(
+    `SELECT count(*) requests,count(distinct r.session) sessions,min(r.at) since,
+    sum(CASE WHEN r.at>? THEN 1 ELSE 0 END) lastHour,
+    sum(CASE WHEN r.at+r.duration>=? THEN 1 ELSE 0 END) overlapping,
+    sum(CASE WHEN s.completed=1 AND s.success=1 AND s.explicit=0 THEN 1 ELSE 0 END) expected
+    FROM routes r LEFT JOIN signals s ON r.id=s.id WHERE r.account=? AND r.at BETWEEN ? AND ?`,
+    item.opened - 3600000,
+    item.opened,
+    item.account,
+    item.opened - 86400000,
+    item.opened,
+  );
+  record(item.id, "route-context", { prior: show(item.id).prior, history });
+}
+
+async function probe(item) {
+  if (
+    !run(
+      "UPDATE incidents SET probe='started' WHERE id=? AND probe IS NULL AND closed IS NULL",
+      item.id,
+    ).changes
+  )
+    return;
+  let verdict = "inconclusive";
+  try {
+    const pool = accounts().filter((x) => x.on && x.user);
+    const target = pool.find((x) => alias(x.user) === item.account);
+    if (!target) throw Error("target-unavailable");
+    const control = pool.find(
+      (x) =>
+        x !== target &&
+        !one("SELECT id FROM incidents WHERE account=? AND closed IS NULL", alias(x.user)),
+    );
+    const [exe, ...args] = config.probe;
+    if (!isAbsolute(exe)) throw Error("invalid-adapter");
+    args.push("--account", target.user, "--model", "gpt-6.3-astra");
+    if (control) args.push("--control", control.user);
+    const windows = (target.windows || []).map(({ name, used, remaining, resetsAt }) => ({
+      name,
+      used,
+      remaining,
+      resetsAt,
+    }));
+    record(item.id, "probe-start", {
+      plan: target.plan,
+      windows,
+      control: control && alias(control.user),
+    });
+    const { stdout } = await execute(exe, args, { timeout: 420000, maxBuffer: 2 ** 21 });
+    const data = JSON.parse(stdout);
+    if (
+      data.version !== 1 ||
+      !["confirmed", "clear", "suspect", "inconclusive"].includes(data.verdict) ||
+      !Array.isArray(data.stages) ||
+      !data.stages.length ||
+      data.stages.length > 3 ||
+      (["confirmed", "clear"].includes(data.verdict) && data.stages.length < 2) ||
+      data.stages.some(
+        (s, i) => s.level !== ["L1", "L2", "L3"][i] || typeof s.decision !== "string",
+      )
+    )
+      throw Error("invalid-result");
+    transaction(() => {
+      for (const stage of data.stages) record(item.id, stage.level, stage);
+    });
+    verdict = data.verdict;
+  } catch (e) {
+    record(item.id, "probe-error", {
+      reason: e.message === "target-unavailable" ? e.message : "adapter-unavailable-or-invalid",
+    });
+  }
+  run("UPDATE incidents SET verdict=?,probe='finished' WHERE id=?", verdict, item.id);
+  record(item.id, "verdict", { verdict });
+  notify(item, "检测结果 " + verdict);
+}
+
+const jobs = new Map(),
+  next = new Map();
+function schedule(key, job, delay = 0) {
+  if (jobs.has(key) || Date.now() < (next.get(key) || 0)) return;
+  const task = job()
+    .catch(() => record("", "worker-error", { key }))
+    .finally(() => {
+      jobs.delete(key);
+      if (delay) next.set(key, Date.now() + delay);
+    });
+  jobs.set(key, task);
+}
+export async function drain() {
+  await Promise.allSettled([...jobs.values()]);
+}
+function notify(item, message) {
+  console.error("Model Guard", item.id, message);
+  if (config.notifyMac === true && process.platform === "darwin") {
+    const body = JSON.stringify(message + " · " + item.id.slice(0, 8));
+    schedule("notify-" + item.id + "-" + message, () =>
+      execute(
+        "/usr/bin/osascript",
+        ["-e", "display notification " + body + ' with title "Model Guard"'],
+        { timeout: 5000 },
+      ),
+    );
+  }
+}
+
+const terminal = new Set([
+  "completed",
+  "failed",
+  "aborted",
+  "interrupted",
+  "cancelled",
+  "canceled",
+  "rejected",
+  "unconfirmed",
+  "operator-required",
+]);
+async function dispatch(item, field) {
+  const op = field === "review" ? "review" : "handoff";
+  if (
+    !run(
+      `UPDATE incidents SET ${field}='reserved' WHERE id=? AND ${field} IS NULL AND closed IS NULL AND released IS NULL`,
+      item.id,
+    ).changes
+  )
+    return;
+  record(item.id, op + "-reserved");
+  try {
+    const { stdout } = await execute(config.arc, ["guard", op, item.id], {
+      cwd: config.reviewDirectory,
+      timeout: 120000,
+    });
+    const row = JSON.parse(stdout);
+    if (!row.requestId) throw Error("No receipt");
+    record(item.id, op + "-submitted", {
+      requestId: row.requestId,
+      taskId: row.taskId || row.threadId,
+      turnId: row.turnId,
+    });
+    run(`UPDATE incidents SET ${field}='submitted' WHERE id=?`, item.id);
+  } catch {
+    let receipt;
+    try {
+      receipt = arc("show", item.id)[field];
+    } catch {}
+    record(item.id, op + "-dispatch-error", { requestId: receipt });
+    run(
+      `UPDATE incidents SET ${field}=? WHERE id=?`,
+      receipt ? "submitted" : "unconfirmed",
+      item.id,
+    );
+    if (!receipt) notify(item, "请检查 ARC 派发状态");
+  }
+}
+
+async function reconcile(item, field) {
+  const op = field === "review" ? "result" : "recovery";
+  try {
+    const { stdout } = await execute(config.arc, ["guard", op, item.id], {
+      cwd: config.reviewDirectory,
+      timeout: 30000,
+      maxBuffer: 2 ** 21,
+    });
+    const row = JSON.parse(stdout);
+    const state = row.state === "not-found" ? "unconfirmed" : row.state;
+    if (!row.requestId || !state) throw Error("Unknown receipt");
+    if (state === item[field]) return;
+    // The native conversation owns the review text. The local journal keeps a stable reference.
+    const { requestId, taskId, turnId, sessionId } = row;
+    const decision =
+      field === "review" && ["REPAIR", "KEEP", "ESCALATE"].includes(row.decision)
+        ? row.decision
+        : null;
+    transaction(() => {
+      record(item.id, field + "-state", { requestId, taskId, turnId, sessionId, state, decision });
+      run(
+        `UPDATE incidents SET ${field}=?,reviewDecision=coalesce(?,reviewDecision) WHERE id=?`,
+        state,
+        decision,
+        item.id,
+      );
+    });
+    if (terminal.has(state) || state === "awaiting-approval")
+      notify(item, (field === "review" ? "Neon 复核 " : "Astra 接力 ") + (decision || state));
+  } catch {
+    if (!seen(item.id, field + "-read-error")) record(item.id, field + "-read-error");
+  }
+}
+
+function collaborate(item) {
+  if (!config.neon || !config.arc || item.released) return;
+  const id = item.id;
+  const needs = one(
+    `SELECT id FROM alerts WHERE incident=? AND blocked=0 AND session<>'' AND reported IS NOT NULL LIMIT 1`,
+    id,
+  );
+  if (!needs) return;
+  if (!item.review) {
+    if (item.verdict !== "pending") schedule("review-" + id, () => dispatch(item, "review"));
+    return;
+  }
+  for (const field of ["review", "handoff"]) {
+    if (item[field] && !terminal.has(item[field])) {
+      schedule(field + "-" + id, () => reconcile(item, field), 15000);
+      return;
+    }
+  }
+  if (
+    !config.handoff ||
+    item.handoff ||
+    item.reviewDecision !== "REPAIR" ||
+    item.verdict !== "confirmed" ||
+    item.quarantine !== "configured"
+  )
+    return;
+  const healthy = one(
+    `SELECT r.id FROM routes r JOIN signals s ON r.id=s.id WHERE r.account<>? AND r.account<>''
+    AND s.success=1 AND s.completed=1 AND s.explicit=0 AND r.at>? AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.account=r.account AND i.closed IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM alerts WHERE id=r.id) AND NOT EXISTS(SELECT 1 FROM gaps WHERE id=r.id) LIMIT 1`,
+    item.account,
+    Math.max(item.opened, Date.now() - 1800000),
+  );
+  if (healthy) schedule("handoff-" + id, () => dispatch(item, "handoff"));
+  else if (!seen(id, "waiting-for-healthy-route")) record(id, "waiting-for-healthy-route");
+}
+
+const retries = new Map();
+function attempt(item, part, fn) {
+  const key = part + item.id;
+  if ((retries.get(key) || 0) > Date.now()) return;
+  try {
+    fn();
+    retries.delete(key);
+  } catch {
+    retries.set(key, Date.now() + 10000);
+    if (!seen(item.id, part + "-error")) record(item.id, part + "-error");
+  }
+}
+export function advance() {
+  if (config.observeOnly) return;
+  for (const item of all("SELECT * FROM incidents WHERE closed IS NULL")) {
+    const id = item.id;
+    if (!item.quarantine || item.quarantine === "failed") {
+      attempt(item, "quarantine", () => {
+        let result;
+        try {
+          result = quarantine(item);
+        } catch {
+          result = "failed";
+        }
+        if (result !== item.quarantine) {
+          run("UPDATE incidents SET quarantine=? WHERE id=?", result, id);
+          record(id, "quarantine", { result });
+          notify(item, "Astra 响应异常 · " + result);
+        }
+        if (result === "failed") throw Error("Could not quarantine");
+      });
+    }
+    attempt(item, "arc", () => publish(item));
+    context(item);
+    if (!item.probe && config.probe && item.account) schedule("probe-" + id, () => probe(item));
+    else if (
+      item.verdict === "pending" &&
+      !item.probe &&
+      (!config.probe || Date.now() - item.opened > 120000)
+    ) {
+      run("UPDATE incidents SET verdict='inconclusive' WHERE id=?", id);
+      record(id, "incomplete", { reason: config.probe ? "missing-route" : "no-adapter" });
+    }
+    collaborate(item);
+  }
+}
+
+export function release(id, keepAccount) {
+  const item = show(id);
+  if (
+    item.closed ||
+    item.probe === "started" ||
+    [item.review, item.handoff].some((v) => v && !terminal.has(v))
+  )
+    throw Error("Incident closed or still processing");
+  if (!item.released && config.arc && item.alerts.some((a) => a.reported)) {
+    const result = arc("resolve", id);
+    if (!result.resolved) throw Error("ARC still holds this incident");
+  }
+  if (!item.released) {
+    run("UPDATE incidents SET released=? WHERE id=?", Date.now(), id);
+    record(id, "session-released");
+  }
+  if (keepAccount) return show(id);
+  const result = item.quarantine === "configured" ? quarantine(item, true) : "unchanged";
+  run("UPDATE incidents SET closed=?,quarantine=? WHERE id=?", Date.now(), result, id);
+  record(id, "closed", { quarantine: result });
+  return show(id);
+}
