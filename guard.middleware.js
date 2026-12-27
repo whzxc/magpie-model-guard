@@ -32,20 +32,15 @@ function failure(id) {
 
 function inspect(reply, ctx, phase) {
   const state = ctx.state;
-  if (
-    !reply ||
-    !state.watch ||
-    state.explicit ||
-    state.blocked ||
-    (ctx.account && ctx.account.kind !== "codex")
-  )
+  if (!reply || !state.watch || state.blocked || (ctx.account && ctx.account.kind !== "codex"))
     return false;
-  const value = typeof reply.top_p === "number" ? reply.top_p : null;
+  const value = !state.explicit && typeof reply.top_p === "number" ? reply.top_p : null;
   if (phase === "created") state.created = value;
   if (typeof reply.id === "string" && /^resp_[a-zA-Z0-9_-]{1,160}$/.test(reply.id))
     state.id = reply.id;
   const served = typeof reply.model === "string" ? reply.model.replace(/^codex\//, "") : "";
   const mismatch = /^gpt-[a-z0-9.-]{1,64}$/.test(served) && served !== "gpt-6.3-astra";
+  if (state.explicit && !mismatch) return false;
   if (ctx.options && ctx.options.diagnostics === true && phase === "created") {
     console.info(
       "MODEL_GUARD_CHECK " +

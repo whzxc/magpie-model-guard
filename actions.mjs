@@ -58,13 +58,17 @@ function quarantine(item, remove = false) {
 
 function publish(item) {
   if (!config.arc || item.released) return;
+  let prior;
   for (const a of all(
-    `SELECT a.*,r.at AS started FROM alerts a LEFT JOIN routes r ON r.id=a.id
-    WHERE incident=? AND coalesce(reported,'')<>?`,
+    `SELECT a.id,a.at,a.session,a.phase,a.created,a.completed,a.blocked,r.at AS started,0 AS risk FROM alerts a LEFT JOIN routes r ON r.id=a.id
+    WHERE incident=? AND coalesce(reported,'')<>?
+    UNION ALL SELECT r.id,r.at,r.session,NULL,NULL,NULL,0,r.at,1 FROM risks x JOIN routes r ON r.id=x.id
+    WHERE x.incident=? AND x.reported IS NULL`,
     item.id,
     item.verdict,
+    item.id,
   )) {
-    const prior = show(item.id).prior;
+    if (prior === undefined) prior = show(item.id).prior;
     const payload = {
       id: item.id,
       responseId: a.id.startsWith("missing-") ? "" : a.id,
@@ -80,7 +84,7 @@ function publish(item) {
     if (!payload.responseId && !payload.session) continue;
     const response = arc("report", null, payload);
     if (response.id !== item.id) throw Error("ARC incident mismatch");
-    run("UPDATE alerts SET reported=? WHERE id=?", item.verdict, a.id);
+    run(`UPDATE ${a.risk ? "risks" : "alerts"} SET reported=? WHERE id=?`, item.verdict, a.id);
     record(item.id, "arc", {
       verdict: item.verdict,
       responseId: a.id,
@@ -284,7 +288,10 @@ function collaborate(item) {
   if (!config.neon || !config.arc || item.released) return;
   const id = item.id;
   const needs = one(
-    `SELECT id FROM alerts WHERE incident=? AND blocked=0 AND session<>'' AND reported IS NOT NULL LIMIT 1`,
+    `SELECT id FROM alerts WHERE incident=? AND blocked=0 AND session<>'' AND reported IS NOT NULL
+    UNION ALL SELECT r.id FROM risks x JOIN routes r ON r.id=x.id
+    WHERE x.incident=? AND r.session<>'' AND x.reported IS NOT NULL LIMIT 1`,
+    id,
     id,
   );
   if (!needs) return;
@@ -301,6 +308,8 @@ function collaborate(item) {
   if (
     !config.handoff ||
     item.handoff ||
+    seen(id, "additional-risk") ||
+    one("SELECT id FROM risks WHERE incident=? LIMIT 1", id) ||
     item.reviewDecision !== "REPAIR" ||
     item.verdict !== "confirmed" ||
     item.quarantine !== "configured"
@@ -333,6 +342,12 @@ export function advance() {
   if (config.observeOnly) return;
   for (const item of all("SELECT * FROM incidents WHERE closed IS NULL")) {
     const id = item.id;
+    // A late signal can race the next tool. Publish its hold before the routing CLI round trip.
+    const late = one(
+      "SELECT id FROM alerts WHERE incident=? AND blocked=0 AND reported IS NULL LIMIT 1",
+      id,
+    );
+    if (late) attempt(item, "arc", () => publish(item));
     if (!item.quarantine || item.quarantine === "failed") {
       attempt(item, "quarantine", () => {
         let result;
@@ -349,7 +364,7 @@ export function advance() {
         if (result === "failed") throw Error("Could not quarantine");
       });
     }
-    attempt(item, "arc", () => publish(item));
+    if (!late) attempt(item, "arc", () => publish(item));
     context(item);
     if (!item.probe && config.probe && item.account) schedule("probe-" + id, () => probe(item));
     else if (
@@ -372,7 +387,7 @@ export function release(id, keepAccount) {
     [item.review, item.handoff].some((v) => v && !terminal.has(v))
   )
     throw Error("Incident closed or still processing");
-  if (!item.released && config.arc && item.alerts.some((a) => a.reported)) {
+  if (!item.released && config.arc && [...item.alerts, ...item.risks].some((a) => a.reported)) {
     const result = arc("resolve", id);
     if (!result.resolved) throw Error("ARC still holds this incident");
   }

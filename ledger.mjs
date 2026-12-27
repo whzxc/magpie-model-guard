@@ -25,12 +25,15 @@ CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY, at INTEGER, session TEXT,
   served TEXT, endpoint TEXT, duration INTEGER, transport TEXT);
 CREATE INDEX IF NOT EXISTS routes_time ON routes(at);
 CREATE INDEX IF NOT EXISTS by_account ON routes(account,at);
+CREATE INDEX IF NOT EXISTS by_finished ON routes(account,at+coalesce(duration,0));
 CREATE TABLE IF NOT EXISTS signals(id TEXT PRIMARY KEY, at INTEGER, session TEXT, explicit INTEGER, success INTEGER, completed REAL);
 CREATE INDEX IF NOT EXISTS signal_time ON signals(at);
 CREATE TABLE IF NOT EXISTS gaps(id TEXT PRIMARY KEY, at INTEGER, created REAL, completed REAL);
 CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, at INTEGER, ref TEXT, phase TEXT, created REAL, completed REAL,
   blocked INTEGER, incident TEXT, reported TEXT, session TEXT, mismatch TEXT, observe INTEGER DEFAULT 0, recovered TEXT);
 CREATE INDEX IF NOT EXISTS by_incident ON alerts(incident);
+CREATE TABLE IF NOT EXISTS risks(id TEXT PRIMARY KEY,incident TEXT,reported TEXT);
+CREATE INDEX IF NOT EXISTS risks_by_incident ON risks(incident);
 CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, opened INTEGER, ref TEXT, account TEXT, verdict TEXT,
   probe TEXT, quarantine TEXT, review TEXT, closed INTEGER, handoff TEXT, reviewDecision TEXT, released INTEGER);
 CREATE INDEX IF NOT EXISTS incidents_open ON incidents(closed,ref);
@@ -238,6 +241,63 @@ export function ingest() {
   return changed;
 }
 
+const unknown = `a.id IS NULL AND (g.id IS NOT NULL OR s.id IS NULL OR s.completed IS NULL OR s.success=0)`;
+const joined = `LEFT JOIN signals s ON r.id=s.id LEFT JOIN alerts a ON a.id=r.id LEFT JOIN gaps g ON g.id=r.id`;
+
+// Magpie can send its own compaction directly, without either plugin callback.
+// A missing signal is evidence of exposure only after a separate account finding.
+function correlate() {
+  if (config.observeOnly) return;
+  const since = Number(
+    one("SELECT value FROM health WHERE name='since'")?.value || config.since || 0,
+  );
+  for (const source of all(`SELECT * FROM incidents WHERE closed IS NULL AND account<>'' AND verdict='confirmed'
+    ORDER BY opened ASC`)) {
+    const context = one(
+      "SELECT data FROM journal WHERE incident=? AND event='route-context' ORDER BY seq LIMIT 1",
+      source.id,
+    );
+    const prior = context ? JSON.parse(context.data).prior : lastGood(source);
+    const lower = Math.max(
+      since,
+      prior?.completedAt || 0,
+      source.released || 0,
+      source.probe === "linked" ? source.opened : 0,
+    );
+    const rows = all(
+      `SELECT r.id,r.at,r.session,r.kind,r.transport,r.duration FROM routes r INDEXED BY by_finished ${joined}
+      WHERE r.account=? AND r.at>=? AND r.at+coalesce(r.duration,0) BETWEEN ? AND ?
+        AND ${unknown} AND coalesce(s.explicit,0)=0 AND NOT EXISTS(SELECT 1 FROM risks WHERE id=r.id)
+      ORDER BY r.at`,
+      source.account,
+      since,
+      lower,
+      Date.now() - 5000,
+    );
+    if (!rows.length) continue;
+    let id = source.id;
+    if (source.review || source.released) {
+      // Never let an earlier review authorize work on newly exposed sessions.
+      id = randomUUID();
+      run(
+        `INSERT INTO incidents(id,opened,ref,account,verdict,probe,quarantine)
+        VALUES(?,?,?,?,'confirmed','linked',?)`,
+        id,
+        Date.now(),
+        source.ref,
+        source.account,
+        source.quarantine,
+      );
+      record(id, "linked-finding", { incident: source.id, scope: "account" });
+      record(source.id, "additional-risk", { incident: id });
+    }
+    for (const row of rows) {
+      run("INSERT INTO risks(id,incident) VALUES(?,?)", row.id, id);
+      record(id, "unobserved-route", { ...row, sampling: "unknown", since: lower });
+    }
+  }
+}
+
 export function assign() {
   transaction(() => {
     for (const a of all(`SELECT a.*,r.account,r.session AS root FROM alerts a LEFT JOIN routes r ON r.id=a.id
@@ -248,7 +308,7 @@ export function assign() {
         !observe &&
         one(
           `SELECT id FROM incidents WHERE closed IS NULL AND released IS NULL AND opened>=?
-        AND ((ref<>'' AND ref=?) OR (account<>'' AND account=?)) AND review IS NULL ORDER BY opened DESC LIMIT 1`,
+        AND ((ref<>'' AND ref=?) OR (account<>'' AND account=?)) AND review IS NULL AND probe IS NOT 'linked' ORDER BY opened DESC LIMIT 1`,
           a.at - 180000,
           a.ref,
           a.account || "",
@@ -281,6 +341,7 @@ export function assign() {
       WHERE a.incident=incidents.id AND r.account<>'' LIMIT 1),'') WHERE account='' AND closed IS NULL`);
     run(`UPDATE incidents SET ref=(SELECT ref FROM alerts a WHERE a.incident=incidents.id AND a.ref<>'' LIMIT 1),quarantine=NULL
       WHERE closed IS NULL AND ref='' AND EXISTS (SELECT 1 FROM alerts a WHERE a.incident=incidents.id AND a.ref<>'')`);
+    correlate();
     for (const row of all(
       `SELECT a.id,a.incident,a.session,i.account,r.at AS started FROM alerts a
       JOIN incidents i ON a.incident=i.id JOIN routes r ON r.id=a.id
@@ -311,6 +372,18 @@ export function assign() {
   });
 }
 
+function lastGood(incident) {
+  return (
+    incident.account &&
+    one(
+      `SELECT r.at,r.id,r.session,s.at AS completedAt FROM signals s INDEXED BY signal_time CROSS JOIN routes r ON r.id=s.id
+    WHERE r.account=? AND s.at<? AND s.explicit=0 AND s.completed=1 AND s.success=1 AND NOT EXISTS(SELECT 1 FROM alerts a WHERE a.id=r.id) AND NOT EXISTS (SELECT 1 FROM gaps WHERE id=r.id) ORDER BY s.at DESC LIMIT 1`,
+      incident.account,
+      incident.opened,
+    )
+  );
+}
+
 export function show(id) {
   const incident = one("SELECT * FROM incidents WHERE id=?", id);
   if (!incident) throw Error("Unknown incident");
@@ -318,14 +391,12 @@ export function show(id) {
     `SELECT a.*,r.kind,r.at AS started,r.served,r.transport,r.duration FROM alerts a LEFT JOIN routes r ON r.id=a.id WHERE a.incident=? ORDER BY a.at`,
     id,
   );
-  const prior =
-    incident.account &&
-    one(
-      `SELECT r.at,r.id,r.session FROM routes r JOIN signals s ON s.id=r.id
-    WHERE r.account=? AND s.at<? AND s.explicit=0 AND s.completed=1 AND s.success=1 AND NOT EXISTS(SELECT 1 FROM alerts a WHERE a.id=r.id) AND NOT EXISTS (SELECT 1 FROM gaps WHERE id=r.id) ORDER BY s.at DESC LIMIT 1`,
-      incident.account,
-      incident.opened,
-    );
+  const prior = lastGood(incident);
+  const risks = all(
+    `SELECT r.id,r.at,r.session,r.kind,r.transport,r.duration,x.reported
+    FROM risks x JOIN routes r ON r.id=x.id WHERE x.incident=? ORDER BY r.at`,
+    id,
+  );
   const journal = all("SELECT at,event,data FROM journal WHERE incident=? ORDER BY seq", id).map(
     (r) => ({ ...r, data: JSON.parse(r.data) }),
   );
@@ -333,6 +404,7 @@ export function show(id) {
     ...incident,
     prior: prior || journal.find((j) => j.event === "route-context")?.data.prior || null,
     alerts,
+    risks,
     journal,
   };
 }
@@ -346,8 +418,8 @@ export function status() {
     count(*) FILTER(WHERE s.success=1 AND s.explicit=0 AND s.completed=1 AND a.id IS NULL AND g.id IS NULL) expected,
     count(a.id) alerts,
     count(*) FILTER(WHERE s.explicit=1) explicit,
-    count(*) FILTER(WHERE a.id IS NULL AND (g.id IS NOT NULL OR s.id IS NULL OR s.completed IS NULL OR s.success=0)) unknown
-    FROM routes r LEFT JOIN signals s ON r.id=s.id LEFT JOIN alerts a ON a.id=r.id LEFT JOIN gaps g ON g.id=r.id WHERE r.at>? AND r.at>=?`,
+    count(*) FILTER(WHERE ${unknown}) unknown
+    FROM routes r ${joined} WHERE r.at>? AND r.at>=?`,
     cutoff,
     Number(last.since || 0),
   );
@@ -359,6 +431,12 @@ export function status() {
     neon: !!config.neon,
     handoff: !!config.handoff,
     coverage,
+    unknownByKind: all(
+      `SELECT r.kind,count(*) requests,min(r.at) first,max(r.at) last FROM routes r ${joined}
+      WHERE r.at>? AND r.at>=? AND ${unknown} GROUP BY r.kind`,
+      cutoff,
+      Number(last.since || 0),
+    ),
     open: all("SELECT * FROM incidents WHERE closed IS NULL"),
     gaps: all("SELECT at,event FROM journal WHERE incident='' ORDER BY seq DESC LIMIT 12"),
   };

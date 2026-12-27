@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import { join } from "node:path";
-import { readFileSync, existsSync, statSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { setTimeout as wait } from "node:timers/promises";
+import {
+  readFileSync,
+  existsSync,
+  statSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  watch as watchFile,
+} from "node:fs";
 import {
   config,
   dir,
@@ -21,9 +28,12 @@ import { advance, drain, release, accountStatus } from "./actions.mjs";
 
 function maintain() {
   const cutoff = Date.now() - 14 * 86400000;
-  run("DELETE FROM gaps WHERE at<?", cutoff);
-  run("DELETE FROM routes WHERE at<? AND id NOT IN (SELECT id FROM alerts)", cutoff);
-  run("DELETE FROM signals WHERE at<? AND id NOT IN (SELECT id FROM alerts)", cutoff);
+  for (const table of ["gaps", "routes", "signals"]) {
+    run(
+      `DELETE FROM ${table} WHERE at<? AND id NOT IN (SELECT id FROM alerts UNION ALL SELECT id FROM risks)`,
+      cutoff,
+    );
+  }
   const path = join(dir, "responses.jsonl");
   const size = statSync(path, { throwIfNoEntry: false })?.size;
   if (
@@ -64,13 +74,33 @@ async function watch(once) {
     beat = 0,
     last = 0,
     recheck = 0;
+  // Wake on middleware warnings without relying on the OS delivering every file event.
+  let watcher, wake;
+  function followLog() {
+    if (once || watcher || !existsSync(config.log)) return;
+    function detach() {
+      watcher?.close();
+      watcher = undefined;
+    }
+    try {
+      watcher = watchFile(config.log, (event) => {
+        if (event === "rename") detach();
+        wake?.();
+      });
+      watcher.on("error", detach);
+    } catch {
+      // Polling also covers log rotation and filesystems without notifications.
+    }
+  }
   for (const sig of ["SIGINT", "SIGTERM"])
     process.once(sig, () => {
       closing = true;
+      wake?.();
     });
   try {
     recover();
     do {
+      followLog();
       if (ingest() || Date.now() >= recheck) {
         assign();
         advance();
@@ -92,13 +122,23 @@ async function watch(once) {
         await drain();
         break;
       }
-      await wait(300);
+      if (!closing)
+        await new Promise((resolve) => {
+          const timer = setTimeout(finish, 300);
+          function finish() {
+            wake = undefined;
+            clearTimeout(timer);
+            resolve();
+          }
+          wake = finish;
+        });
     } while (!closing);
     await drain();
   } catch (e) {
     health("error", e.code || "worker-failed");
     throw e;
   } finally {
+    watcher?.close();
     health("heartbeat", 0);
     unlinkSync(lock);
   }
