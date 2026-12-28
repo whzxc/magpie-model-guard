@@ -32,7 +32,7 @@ export async function accountStatus() {
 const arc = (op, id, input) =>
   JSON.parse(cli(config.arc, ["guard", op, ...(id ? [id] : [])], input && JSON.stringify(input)));
 const seen = (id, event) =>
-  one("SELECT seq FROM journal WHERE incident=? AND event=? LIMIT 1", id, event);
+  one("SELECT at FROM journal WHERE incident=? AND event=? ORDER BY seq LIMIT 1", id, event);
 
 function quarantine(item, remove = false) {
   if (!item.ref || !config.manageQuarantine) return "unavailable";
@@ -239,7 +239,66 @@ const terminal = new Set([
   "unconfirmed",
   "operator-required",
 ]);
-async function dispatch(item, field) {
+async function writerReady(item, field) {
+  const { id } = item;
+  const key = field + "-" + id;
+  let row;
+  try {
+    const { stdout } = await execute(config.arc, ["guard", "show", id], {
+      timeout: 10000,
+      maxBuffer: 2 ** 21,
+    });
+    row = JSON.parse(stdout);
+  } catch {}
+  if (!one("SELECT id FROM incidents WHERE id=? AND released IS NULL AND closed IS NULL", id))
+    return false;
+  if (
+    row?.id !== id ||
+    (row.writerStopped !== undefined && typeof row.writerStopped !== "boolean")
+  ) {
+    if (!seen(id, "writer-read-error")) {
+      record(id, "writer-read-error");
+      notify(item, "暂时无法确认原回合是否结束，将自动重试");
+    }
+    next.set(key, Date.now() + 30000);
+    return false;
+  }
+  if (row.resolved) {
+    next.set(key, Infinity);
+    return false;
+  }
+  if (row[field]) {
+    // A receipt already owned by ARC must be reconciled without another reservation.
+    run(
+      `UPDATE incidents SET ${field}='submitted' WHERE id=? AND ${field} IS NULL AND closed IS NULL AND released IS NULL`,
+      id,
+    );
+    return false;
+  }
+  if (row.writerStopped !== false) return true;
+
+  const event = field + "-waiting-for-stop";
+  const wait = seen(id, event);
+  if (!wait) record(id, event, { reason: "awaiting-stop-or-interrupt" });
+  const overdue = wait && Date.now() - wait.at >= 300000;
+  if (overdue && !seen(id, event + "-timeout")) {
+    record(id, event + "-timeout");
+    notify(
+      item,
+      field === "review"
+        ? "尚未确认原回合结束，仅派发 Neon 只读复核"
+        : "尚未确认原回合结束，暂缓 Astra 接力，将自动重试",
+    );
+  }
+  if (overdue && field === "review") return true;
+  next.set(key, Date.now() + (overdue ? 60000 : 15000));
+  return false;
+}
+
+async function dispatch(item, field, direct = false) {
+  if ((field === "handoff" || direct) && !(await writerReady(item, field))) return;
+  // New exposure can be linked while the asynchronous ARC lookup is in flight.
+  if (field === "handoff" && hasRisk(item.id)) return;
   const op = field === "review" ? "review" : "handoff";
   if (
     !run(
@@ -360,6 +419,10 @@ function hasAdditionalRisk(id) {
   );
 }
 
+function hasRisk(id) {
+  return one("SELECT id FROM risks WHERE incident=? LIMIT 1", id) || hasAdditionalRisk(id);
+}
+
 function collaborate(item) {
   if (!config.neon || !config.arc || item.released) return;
   const id = item.id;
@@ -372,7 +435,14 @@ function collaborate(item) {
   );
   if (!needs) return;
   if (!item.review) {
-    if (item.verdict !== "pending") schedule("review-" + id, () => dispatch(item, "review"));
+    if (item.verdict !== "pending")
+      schedule("review-" + id, () => {
+        const direct =
+          !needs.id.startsWith("missing-") &&
+          !hasRisk(id) &&
+          !one("SELECT id FROM alerts WHERE incident=? AND blocked=0 AND id<>? LIMIT 1", id, needs.id);
+        return dispatch(item, "review", direct);
+      });
     return;
   }
   for (const field of ["review", "handoff"]) {
@@ -387,8 +457,7 @@ function collaborate(item) {
     item.handoff ||
     item.reviewDecision !== "REPAIR" ||
     item.review !== "completed" ||
-    hasAdditionalRisk(id) ||
-    one("SELECT id FROM risks WHERE incident=? LIMIT 1", id) ||
+    hasRisk(id) ||
     item.verdict !== "confirmed" ||
     item.quarantine !== "configured"
   )
