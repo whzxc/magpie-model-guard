@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS gaps(id TEXT PRIMARY KEY, at INTEGER, created REAL, c
 CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, at INTEGER, ref TEXT, phase TEXT, created REAL, completed REAL,
   blocked INTEGER, incident TEXT, reported TEXT, session TEXT, mismatch TEXT, observe INTEGER DEFAULT 0, recovered TEXT);
 CREATE INDEX IF NOT EXISTS by_incident ON alerts(incident);
+CREATE TABLE IF NOT EXISTS preludes(id TEXT PRIMARY KEY, kinds TEXT);
 CREATE TABLE IF NOT EXISTS risks(id TEXT PRIMARY KEY,incident TEXT,reported TEXT);
 CREATE INDEX IF NOT EXISTS risks_by_incident ON risks(incident);
 CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, opened INTEGER, ref TEXT, account TEXT, verdict TEXT,
@@ -185,6 +186,18 @@ function warning(line) {
     mismatch,
     +(r.observe === true),
   );
+  if (Array.isArray(r.prelude)) {
+    const kinds = r.prelude
+      .filter(
+        (k) =>
+          typeof k === "string" &&
+          /^(?:response\.(?:in_progress|queued|metadata)|codex\.(?:response\.metadata|rate_limits)|keepalive|other)$/.test(
+            k,
+          ),
+      )
+      .slice(0, 7);
+    if (kinds.length) run("INSERT OR IGNORE INTO preludes VALUES(?,?)", id, JSON.stringify(kinds));
+  }
 }
 
 const sources = [
@@ -242,6 +255,8 @@ export function ingest() {
 }
 
 const unknown = `a.id IS NULL AND (g.id IS NOT NULL OR s.id IS NULL OR s.completed IS NULL OR s.success=0)`;
+// These UI suggestions cannot execute tools or replace the conversation context.
+export const taskRoute = `r.kind NOT IN ('composer_predictions','thread_title','thread_title_reconsideration','title_generation','thread_description','thread_summary')`;
 const joined = `LEFT JOIN signals s ON r.id=s.id LEFT JOIN alerts a ON a.id=r.id LEFT JOIN gaps g ON g.id=r.id`;
 
 // Magpie can send its own compaction directly, without either plugin callback.
@@ -267,7 +282,7 @@ function correlate() {
     const rows = all(
       `SELECT r.id,r.at,r.session,r.kind,r.transport,r.duration FROM routes r INDEXED BY by_finished ${joined}
       WHERE r.account=? AND r.at>=? AND r.at+coalesce(r.duration,0) BETWEEN ? AND ?
-        AND ${unknown} AND coalesce(s.explicit,0)=0 AND NOT EXISTS(SELECT 1 FROM risks WHERE id=r.id)
+        AND ${taskRoute} AND ${unknown} AND coalesce(s.explicit,0)=0 AND NOT EXISTS(SELECT 1 FROM risks WHERE id=r.id)
       ORDER BY r.at`,
       source.account,
       since,
@@ -332,6 +347,7 @@ export function assign() {
         completed: a.completed,
         mismatch: a.mismatch,
         blocked: !!a.blocked,
+        prelude: JSON.parse(one("SELECT kinds FROM preludes WHERE id=?", a.id)?.kinds || "null"),
         rule: "astra-1",
       });
     }
@@ -350,7 +366,7 @@ export function assign() {
     )) {
       const next = one(
         `SELECT r.id,r.account,r.at,s.at AS completed FROM routes r JOIN signals s ON s.id=r.id
-       WHERE r.session=? AND r.at>? AND r.at<? AND s.success=1 AND s.explicit=0 AND s.completed=1
+       WHERE ${taskRoute} AND r.session=? AND r.at>? AND r.at<? AND s.success=1 AND s.explicit=0 AND s.completed=1
        AND r.account<>'' AND r.account<>? AND NOT EXISTS(SELECT 1 FROM alerts other WHERE other.id=r.id)
        AND NOT EXISTS (SELECT 1 FROM gaps WHERE id=r.id)
        ORDER BY r.at LIMIT 1`,
@@ -377,11 +393,18 @@ function lastGood(incident) {
     incident.account &&
     one(
       `SELECT r.at,r.id,r.session,s.at AS completedAt FROM signals s INDEXED BY signal_time CROSS JOIN routes r ON r.id=s.id
-    WHERE r.account=? AND s.at<? AND s.explicit=0 AND s.completed=1 AND s.success=1 AND NOT EXISTS(SELECT 1 FROM alerts a WHERE a.id=r.id) AND NOT EXISTS (SELECT 1 FROM gaps WHERE id=r.id) ORDER BY s.at DESC LIMIT 1`,
+    WHERE ${taskRoute} AND r.account=? AND s.at<? AND s.explicit=0 AND s.completed=1 AND s.success=1 AND NOT EXISTS(SELECT 1 FROM alerts a WHERE a.id=r.id) AND NOT EXISTS (SELECT 1 FROM gaps WHERE id=r.id) ORDER BY s.at DESC LIMIT 1`,
       incident.account,
       incident.opened,
     )
   );
+}
+
+export function resolveId(id) {
+  if (!/^[a-f0-9]{8}$/i.test(id)) return id;
+  const hits = all("SELECT id FROM incidents WHERE id LIKE ? LIMIT 2", id + "%");
+  if (hits.length !== 1) throw Error("Use a unique eight-character prefix or the full incident ID");
+  return hits[0].id;
 }
 
 export function show(id) {
@@ -430,9 +453,19 @@ export function status() {
     arc: !!config.arc,
     neon: !!config.neon,
     handoff: !!config.handoff,
+    notifications:
+      config.notifyMac && process.platform === "darwin"
+        ? config.arc
+          ? "arc"
+          : "osascript"
+        : "off",
+    lastNotification:
+      one(
+        "SELECT at,event,incident FROM journal WHERE event IN ('notification-sent','notification-failed') ORDER BY seq DESC LIMIT 1",
+      ) || null,
     coverage,
     unknownByKind: all(
-      `SELECT r.kind,count(*) requests,min(r.at) first,max(r.at) last FROM routes r ${joined}
+      `SELECT r.kind,CASE WHEN ${taskRoute} THEN 'task' ELSE 'auxiliary' END AS scope,count(*) requests,min(r.at) first,max(r.at) last FROM routes r ${joined}
       WHERE r.at>? AND r.at>=? AND ${unknown} GROUP BY r.kind`,
       cutoff,
       Number(last.since || 0),

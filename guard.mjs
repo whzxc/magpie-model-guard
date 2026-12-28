@@ -18,6 +18,7 @@ import {
   run,
   ingest,
   assign,
+  resolveId,
   show,
   status,
   record,
@@ -163,7 +164,7 @@ try {
       result = accountStatus();
       break;
     case "show":
-      result = show(id);
+      result = show(resolveId(id));
       break;
     case "resume":
     case "release":

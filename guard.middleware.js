@@ -82,6 +82,7 @@ function inspect(reply, ctx, phase) {
         observe: !state.enforce,
         created: state.created == null ? null : state.created,
         completed: phase === "created" ? null : value,
+        prelude: state.prelude,
         blocked,
       }),
   );
@@ -93,6 +94,7 @@ export function onEvent(event, ctx) {
   if (!ctx.state.watch) return;
   if (ctx.state.blocked) return null;
   if (event.type === "response.created") {
+    ctx.state.sawCreated = true;
     if (inspect(event.response, ctx, "created")) {
       return {
         type: "response.failed",
@@ -102,8 +104,21 @@ export function onEvent(event, ctx) {
     }
   } else if (event.type === "response.completed") {
     inspect(event.response, ctx, "completed");
-  } else if (event.type !== "response.in_progress") {
-    ctx.state.started = true;
+  } else {
+    const metadata = [
+      "response.in_progress",
+      "response.queued",
+      "response.metadata",
+      "codex.response.metadata",
+      "codex.rate_limits",
+      "keepalive",
+    ].includes(event.type);
+    if (!metadata) ctx.state.started = true;
+    if (!ctx.state.sawCreated) {
+      const prelude = ctx.state.prelude || (ctx.state.prelude = []);
+      const kind = metadata ? event.type : "other";
+      if (!prelude.includes(kind)) prelude.push(kind);
+    }
   }
 }
 

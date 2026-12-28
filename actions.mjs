@@ -1,7 +1,7 @@
 import { spawnSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isAbsolute } from "node:path";
-import { config, one, all, run, show, record, alias, transaction } from "./ledger.mjs";
+import { config, one, all, run, show, record, alias, transaction, taskRoute } from "./ledger.mjs";
 
 const execute = promisify(execFile);
 const cli = (bin, args, input) => {
@@ -169,7 +169,14 @@ async function probe(item) {
   }
   run("UPDATE incidents SET verdict=?,probe='finished' WHERE id=?", verdict, item.id);
   record(item.id, "verdict", { verdict });
-  notify(item, "检测结果 " + verdict);
+  const results = {
+    confirmed: "已确认 Astra 响应异常",
+    suspect: "检测结果可疑，需要核查",
+    clear: "复测未重现异常，原处置保留",
+    inconclusive: "检测证据不足，需要核查",
+  };
+  const exposed = one("SELECT id FROM alerts WHERE incident=? AND blocked=0 LIMIT 1", item.id);
+  notify(item, results[verdict] + (exposed && config.neon ? "，等待 Neon 复核" : ""));
 }
 
 const jobs = new Map(),
@@ -190,14 +197,29 @@ export async function drain() {
 function notify(item, message) {
   console.error("Model Guard", item.id, message);
   if (config.notifyMac === true && process.platform === "darwin") {
-    const body = JSON.stringify(message + " · " + item.id.slice(0, 8));
-    schedule("notify-" + item.id + "-" + message, () =>
-      execute(
-        "/usr/bin/osascript",
-        ["-e", "display notification " + body + ' with title "Model Guard"'],
-        { timeout: 5000 },
-      ),
-    );
+    const channel = config.arc ? "arc" : "osascript";
+    schedule("notify-" + item.id + "-" + message, async () => {
+      try {
+        if (config.arc) {
+          const request = execute(config.arc, ["guard", "notify", item.id], { timeout: 10000 });
+          request.child.stdin.once("error", () => request.child.kill());
+          request.child.stdin.end(JSON.stringify({ message }));
+          if (JSON.parse((await request).stdout).sent !== true)
+            throw Error("No notification receipt");
+        } else {
+          const body = JSON.stringify(message + " · " + item.id.slice(0, 8));
+          await execute(
+            "/usr/bin/osascript",
+            ["-e", "display notification " + body + ' with title "Model Guard"'],
+            { timeout: 5000 },
+          );
+        }
+        record(item.id, "notification-sent", { channel, message });
+      } catch {
+        record(item.id, "notification-failed", { channel, message });
+        console.error("Model Guard", item.id, "notification failed", channel);
+      }
+    });
   }
 }
 
@@ -250,7 +272,9 @@ async function dispatch(item, field) {
   }
 }
 
+const readFailures = new Map();
 async function reconcile(item, field) {
+  const key = field + "-" + item.id;
   const op = field === "review" ? "result" : "recovery";
   try {
     const { stdout } = await execute(config.arc, ["guard", op, item.id], {
@@ -261,6 +285,7 @@ async function reconcile(item, field) {
     const row = JSON.parse(stdout);
     const state = row.state === "not-found" ? "unconfirmed" : row.state;
     if (!row.requestId || !state) throw Error("Unknown receipt");
+    readFailures.delete(key);
     if (state === item[field]) return;
     // The native conversation owns the review text. The local journal keeps a stable reference.
     const { requestId, taskId, turnId, sessionId } = row;
@@ -269,7 +294,15 @@ async function reconcile(item, field) {
         ? row.decision
         : null;
     transaction(() => {
-      record(item.id, field + "-state", { requestId, taskId, turnId, sessionId, state, decision });
+      record(item.id, field + "-state", {
+        requestId,
+        taskId,
+        turnId,
+        sessionId,
+        state,
+        decision,
+        reason: row.reason === "permission-denied" ? row.reason : undefined,
+      });
       run(
         `UPDATE incidents SET ${field}=?,reviewDecision=coalesce(?,reviewDecision) WHERE id=?`,
         state,
@@ -277,11 +310,49 @@ async function reconcile(item, field) {
         item.id,
       );
     });
-    if (terminal.has(state) || state === "awaiting-approval")
-      notify(item, (field === "review" ? "Neon 复核 " : "Astra 接力 ") + (decision || state));
+    if (terminal.has(state) || state === "awaiting-approval") {
+      const label = field === "review" ? "Neon 复核" : "Astra 接力";
+      const outcome =
+        {
+          KEEP: "成果可保留，原会话待解除限制",
+          REPAIR: "建议修复，接力前需确认原任务已停止",
+          ESCALATE: "需要你确认，请查看复核结果",
+          completed: "已完成，请查看结果",
+          "awaiting-approval": "等待授权",
+          failed:
+            row.reason === "permission-denied" ? "权限被拒，复核未完成" : "执行失败，请检查任务",
+        }[decision || state] || "未能确认完成，请检查任务";
+      notify(item, label + " · " + outcome);
+    }
   } catch {
-    if (!seen(item.id, field + "-read-error")) record(item.id, field + "-read-error");
+    const failures = (readFailures.get(key) || 0) + 1;
+    readFailures.set(key, failures);
+    if (failures === 1) record(item.id, field + "-read-error");
+    if (failures === 4) {
+      record(item.id, field + "-read-stalled");
+      notify(
+        item,
+        (field === "review" ? "Neon 复核" : "Astra 接力") + " · 暂时无法读取进度，保留会话限制",
+      );
+    }
   }
+}
+
+function hasAdditionalRisk(id) {
+  // Earlier versions opened separate reviews for unobserved UI requests.
+  // Only disregard one after closure and with all original route evidence intact.
+  return all("SELECT data FROM journal WHERE incident=? AND event='additional-risk'", id).some(
+    (row) => {
+      const linked = JSON.parse(row.data).incident;
+      return !one(
+        `SELECT i.id FROM incidents i WHERE i.id=? AND i.probe='linked' AND i.closed IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM alerts WHERE incident=i.id)
+      AND EXISTS(SELECT 1 FROM risks WHERE incident=i.id)
+      AND NOT EXISTS(SELECT 1 FROM risks x LEFT JOIN routes r ON r.id=x.id WHERE x.incident=i.id AND (r.kind IS NULL OR ${taskRoute}))`,
+        linked,
+      );
+    },
+  );
 }
 
 function collaborate(item) {
@@ -301,22 +372,24 @@ function collaborate(item) {
   }
   for (const field of ["review", "handoff"]) {
     if (item[field] && !terminal.has(item[field])) {
-      schedule(field + "-" + id, () => reconcile(item, field), 15000);
+      const key = field + "-" + id;
+      schedule(key, () => reconcile(item, field), readFailures.get(key) >= 4 ? 120000 : 15000);
       return;
     }
   }
   if (
     !config.handoff ||
     item.handoff ||
-    seen(id, "additional-risk") ||
-    one("SELECT id FROM risks WHERE incident=? LIMIT 1", id) ||
     item.reviewDecision !== "REPAIR" ||
+    item.review !== "completed" ||
+    hasAdditionalRisk(id) ||
+    one("SELECT id FROM risks WHERE incident=? LIMIT 1", id) ||
     item.verdict !== "confirmed" ||
     item.quarantine !== "configured"
   )
     return;
   const healthy = one(
-    `SELECT r.id FROM routes r JOIN signals s ON r.id=s.id WHERE r.account<>? AND r.account<>''
+    `SELECT r.id FROM routes r JOIN signals s ON r.id=s.id WHERE ${taskRoute} AND r.account<>? AND r.account<>''
     AND s.success=1 AND s.completed=1 AND s.explicit=0 AND r.at>? AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.account=r.account AND i.closed IS NULL)
     AND NOT EXISTS(SELECT 1 FROM alerts WHERE id=r.id) AND NOT EXISTS(SELECT 1 FROM gaps WHERE id=r.id) LIMIT 1`,
     item.account,
@@ -359,7 +432,15 @@ export function advance() {
         if (result !== item.quarantine) {
           run("UPDATE incidents SET quarantine=? WHERE id=?", result, id);
           record(id, "quarantine", { result });
-          notify(item, "Astra 响应异常 · " + result);
+          const exposed = one("SELECT id FROM alerts WHERE incident=? AND blocked=0 LIMIT 1", id);
+          const finding =
+            item.probe === "linked"
+              ? "发现缺少采样的关联任务"
+              : exposed
+                ? "Astra 异常输出可能已送达"
+                : "已拦截 Astra 异常响应";
+          const action = result === "configured" ? "已隔离可疑路由" : "未能隔离，请检查账号";
+          notify(item, finding + "，" + action);
         }
         if (result === "failed") throw Error("Could not quarantine");
       });

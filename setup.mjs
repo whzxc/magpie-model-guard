@@ -142,7 +142,11 @@ async function install(opts) {
   if (arc) {
     executable(codex, "codex");
     const status = JSON.parse(run(executable(arc, "arc"), ["guard", "status"]));
-    if (!Object.hasOwn(status, "heldIncidents")) throw Error("Upgrade ARC before enabling hooks");
+    if (
+      !Object.hasOwn(status, "heldIncidents") ||
+      !run(arc, ["guard", "--help"]).includes("notify <incident>")
+    )
+      throw Error("Upgrade ARC to 0.9.66 or newer before enabling hooks");
   }
   const hooks = !!codex;
   if (existsSync(shim) && !shimOwned())
