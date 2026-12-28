@@ -6,7 +6,7 @@
   "repository": "github:whzxc/magpie-model-guard",
   "type": "module",
   "scripts": {
-    "check": "node --check guard.middleware.js && node --check guard.hooks.mjs && node --check guard.mjs && node --check ledger.mjs && node --check actions.mjs && node --check setup.mjs && node --check codex-hooks.mjs && python3 -B -c \"from pathlib import Path; compile(Path('probe/guard_probe.py').read_bytes(), 'guard_probe.py', 'exec')\""
+    "check": "node --check guard.middleware.js && node --check guard.hooks.mjs && node --check guard.mjs && node --check ledger.mjs && node --check actions.mjs && node --check disable.mjs && node --check setup.mjs && node --check codex-hooks.mjs && python3 -B -c \"from pathlib import Path; compile(Path('probe/guard_probe.py').read_bytes(), 'guard_probe.py', 'exec')\""
   },
   "magpie": {
     "middleware": "./guard.middleware.js",

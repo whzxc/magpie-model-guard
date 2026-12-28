@@ -161,7 +161,7 @@ try {
       result = status();
       break;
     case "accounts":
-      result = accountStatus();
+      result = await accountStatus();
       break;
     case "show":
       result = show(resolveId(id));

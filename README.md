@@ -26,6 +26,23 @@ node setup.mjs install
 
 安装器会将插件复制到用户目录、在 Magpie 注册插件，并通过用户级 LaunchAgent 运行本地服务。只用 `magpie plugin add` 加载这个仓库时，默认仅观察，不会安装服务和 ARC 钩子。
 
+## 可选的账号全局停用
+
+默认只隔离可疑的 Astra 路由。如需在确认异常后停用本机 Magpie 中的整个 Codex 账号，运行以下命令。停用会影响所有经此网关使用该账号的模型和客户端，与路由隔离是否成功无关。
+
+```sh
+node setup.mjs install --disable-confirmed
+model-guard status
+```
+
+`disableConfirmed` 为 `true` 时，`disableConfirmedSince` 是本次开启的 Unix 毫秒时间。只有从此时起新发生、经过 L1 和 L2（必要时还有 L3）且探针完成并判为 `confirmed` 的主事件才会触发。观察记录、可疑或证据不足的事件、关联事件和历史记录都不会触发。重复安装保留开关和起始时间。`node setup.mjs install --no-disable-confirmed` 可单独关闭此功能。切换到观察模式或卸载也会关闭，重新开启时重新计时。
+
+此功能需要 Magpie 支持 `gateway-key admin <id> local` 和本机管理接口。服务按账号摘要核对唯一目标，已停用时跳过写入。需要停用时，服务创建一个随机命名的临时密钥，授予本机管理权限，仅向回环地址发送停用请求，随后删除密钥并核实删除结果，再读回账号状态。进程中断后优先清理遗留的密钥。
+
+Magpie 对主账号可能只执行暂停，也可能拒绝停用最后一个可用账号。若读回时开关仍为开启，Model Guard 会报告停用未核实，继续保留路由隔离并按计划重试。请核对 Magpie 中该账号的状态。插件不会切换客户端登录或删除账号。
+
+`model-guard status` 的 `accountDisable` 显示待处理任务 `pending`、重试耗尽的任务 `failed`、尚未核实删除的密钥名称 `cleanup` 和最近一次结果 `last`。用 `model-guard show ID` 查看事件记录。核实停用后记录 `account-disabled`，其中 `disabled` 表示本次停用，`already-off` 表示读回时已停用。失败记录 `account-disable-failed` 和原因，服务在 1 分钟、5 分钟后各重试一次。若提示密钥清理失败，请立即用 `magpie gateway-key list` 核对 `cleanup` 中的完整名称，若仍存在，用 `magpie gateway-key remove <id>` 删除对应密钥并再次核对。清理未核实前暂停其他全局停用。重试耗尽后请手动检查账号状态。
+
 ## 接入 ARC
 
 使用 ARC 0.9.66 或更新版本。Codex 需要支持并启用原生 hooks。以下命令会备份用户级配置，添加并验证六个指向已选 ARC 可执行文件的命令钩子。安装前请确认这两个可执行文件的来源。如果你使用桌面版 Codex，请将 `--codex` 指向该客户端实际使用的可执行文件。
@@ -76,7 +93,7 @@ arc guard recovery ID
 Magpie 内部生成上下文摘要时可能绕过插件，账号隔离也可能对这类请求无效。这些 `compact` 请求保留为 `unknown`，单独出现不会触发额外调用。若分级检测确认账号异常，插件会查找从上次正常采样起与风险时段重叠的同账号缺失记录，最早追溯到启用后仍留存的用量记录。`show` 将它们列在 `risks`，与实际异常 `alerts` 分开。启用 ARC 和 Neon 后，关联会话会被限制并送复核。涉及未知采样的事件不会自动发起修复。复核开始后新发现的风险会单独关联原事件，沿用该账号的检测结果。
 
 - `model-guard resume ID` 解除此次事件对会话的限制，保留账号隔离。
-- `model-guard release ID` 结案并解除本事件设置的隔离。其他事件仍引用此账号时继续隔离。这个命令不会启用手工停用的账号。
+- `model-guard release ID` 结案并解除本事件设置的隔离。其他事件仍引用此账号时继续隔离。此操作和卸载都不会重新启用已停用的账号。需要恢复时请在 Magpie 中手动启用。
 - `model-guard uninstall` 移除自己注册的 Codex 钩子、Magpie 插件、登录服务和命令入口。保留本机记录、安装副本、配置备份和 npm 缓存。卸载后不再保护后续请求。重新安装前请核对已有隔离。
 
 ## 数据

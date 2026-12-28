@@ -18,6 +18,13 @@ process.umask(0o077);
 mkdirSync(dir, { recursive: true, mode: 0o700 });
 chmodSync(dir, 0o700);
 export const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+export const disableSince =
+  config.disableConfirmed === true &&
+  config.observeOnly === false &&
+  Number.isSafeInteger(config.disableConfirmedSince) &&
+  config.disableConfirmedSince > 0
+    ? config.disableConfirmedSince
+    : null;
 export const db = new DatabaseSync(join(dir, "guard.sqlite"));
 db.exec(`PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS cursor(source TEXT PRIMARY KEY, inode TEXT, offset INTEGER);
@@ -40,6 +47,8 @@ CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, opened INTEGER, ref TE
 CREATE INDEX IF NOT EXISTS incidents_open ON incidents(closed,ref);
 CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY, at INTEGER, incident TEXT, event TEXT, data TEXT);
 CREATE INDEX IF NOT EXISTS journal_incident ON journal(incident,seq);
+CREATE TABLE IF NOT EXISTS disable_jobs(incident TEXT PRIMARY KEY, since INTEGER NOT NULL,
+  attempts INTEGER DEFAULT 0, nextAt INTEGER DEFAULT 0, reason TEXT, keyName TEXT);
 CREATE TABLE IF NOT EXISTS health(name TEXT PRIMARY KEY, value TEXT);`);
 
 const stmt = new Map();
@@ -446,8 +455,21 @@ export function status() {
     cutoff,
     Number(last.since || 0),
   );
+  const action = one(`SELECT incident,at,event,data FROM journal
+    WHERE event IN ('account-disabled','account-disable-failed') ORDER BY seq DESC LIMIT 1`);
+  const jobs = all(
+    "SELECT incident,attempts,nextAt,reason,keyName FROM disable_jobs ORDER BY rowid",
+  );
   return {
     last,
+    disableConfirmed: disableSince !== null,
+    disableConfirmedSince: disableSince,
+    accountDisable: {
+      pending: jobs.filter((j) => j.nextAt !== null),
+      failed: jobs.filter((j) => j.nextAt === null),
+      cleanup: jobs.find((j) => j.keyName)?.keyName || null,
+      last: action ? { ...action, data: JSON.parse(action.data) } : null,
+    },
     online: Date.now() - Number(last.heartbeat) < 45000,
     mode: config.observeOnly ? "observe" : "protect",
     arc: !!config.arc,

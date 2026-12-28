@@ -2,6 +2,7 @@ import { spawnSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isAbsolute } from "node:path";
 import { config, one, all, run, show, record, alias, transaction, taskRoute } from "./ledger.mjs";
+import { accounts, enqueueDisable, processDisables } from "./disable.mjs";
 
 const execute = promisify(execFile);
 const cli = (bin, args, input) => {
@@ -10,9 +11,8 @@ const cli = (bin, args, input) => {
   if (r.status !== 0) throw Error("Local command failed: " + args[0] + " " + args[1]);
   return r.stdout.trim();
 };
-const accounts = () => JSON.parse(cli(config.magpie, ["accounts", "codex", "--json"]));
-export function accountStatus() {
-  return accounts()
+export async function accountStatus() {
+  return (await accounts())
     .filter((row) => row.user)
     .map((row) => {
       const account = alias(row.user);
@@ -119,9 +119,10 @@ async function probe(item) {
     ).changes
   )
     return;
-  let verdict = "inconclusive";
+  let verdict = "inconclusive",
+    stages = [];
   try {
-    const pool = accounts().filter((x) => x.on && x.user);
+    const pool = (await accounts()).filter((x) => x.on && x.user);
     const target = pool.find((x) => alias(x.user) === item.account);
     if (!target) throw Error("target-unavailable");
     const control = pool.find(
@@ -154,21 +155,25 @@ async function probe(item) {
       data.stages.length > 3 ||
       (["confirmed", "clear"].includes(data.verdict) && data.stages.length < 2) ||
       data.stages.some(
-        (s, i) => s.level !== ["L1", "L2", "L3"][i] || typeof s.decision !== "string",
+        (s, i) =>
+          s.level !== ["L1", "L2", "L3"][i] || typeof s.decision !== "string" || !s.decision.trim(),
       )
     )
       throw Error("invalid-result");
-    transaction(() => {
-      for (const stage of data.stages) record(item.id, stage.level, stage);
-    });
+    stages = data.stages;
     verdict = data.verdict;
   } catch (e) {
     record(item.id, "probe-error", {
       reason: e.message === "target-unavailable" ? e.message : "adapter-unavailable-or-invalid",
     });
   }
-  run("UPDATE incidents SET verdict=?,probe='finished' WHERE id=?", verdict, item.id);
-  record(item.id, "verdict", { verdict });
+  const queued = transaction(() => {
+    for (const stage of stages) record(item.id, stage.level, stage);
+    run("UPDATE incidents SET verdict=?,probe='finished' WHERE id=?", verdict, item.id);
+    record(item.id, "verdict", { verdict });
+    return verdict === "confirmed" && enqueueDisable(item.id);
+  });
+  if (queued) return;
   const results = {
     confirmed: "已确认 Astra 响应异常",
     suspect: "检测结果可疑，需要核查",
@@ -192,7 +197,7 @@ function schedule(key, job, delay = 0) {
   jobs.set(key, task);
 }
 export async function drain() {
-  await Promise.allSettled([...jobs.values()]);
+  while (jobs.size) await Promise.allSettled([...jobs.values()]);
 }
 function notify(item, message) {
   console.error("Model Guard", item.id, message);
@@ -412,6 +417,8 @@ function attempt(item, part, fn) {
   }
 }
 export function advance() {
+  if (one("SELECT 1 FROM disable_jobs WHERE nextAt<=? OR keyName IS NOT NULL LIMIT 1", Date.now()))
+    schedule("disable", () => processDisables(notify), 1000);
   if (config.observeOnly) return;
   for (const item of all("SELECT * FROM incidents WHERE closed IS NULL")) {
     const id = item.id;
@@ -447,7 +454,13 @@ export function advance() {
     }
     if (!late) attempt(item, "arc", () => publish(item));
     context(item);
-    if (!item.probe && config.probe && item.account) schedule("probe-" + id, () => probe(item));
+    if (
+      ["pending", "inconclusive"].includes(item.verdict) &&
+      !item.probe &&
+      config.probe &&
+      item.account
+    )
+      schedule("probe-" + id, () => probe(item));
     else if (
       item.verdict === "pending" &&
       !item.probe &&

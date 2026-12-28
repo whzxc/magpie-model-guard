@@ -60,7 +60,7 @@ def invoke(argv, *, cwd=None, env=None, timeout=12):
 
 def magpie(*args):
     try:
-        return json.loads(invoke(["magpie", *args, "--json"]))
+        return json.loads(invoke(["magpie", *args, "--json"], timeout=30 if args[0] == "accounts" else 12))
     except subprocess.CalledProcessError as exc:
         if UNROUTABLE.search((exc.stderr or exc.output).decode(errors="replace")):
             raise Failure("account_not_routable") from None

@@ -45,6 +45,7 @@ const files = [
   "guard.mjs",
   "ledger.mjs",
   "actions.mjs",
+  "disable.mjs",
   "setup.mjs",
   "codex-hooks.mjs",
   "probe/guard_probe.py",
@@ -102,7 +103,13 @@ function checkIdle() {
     !existsSync(join(plugin, "guard.mjs"))
   )
     return [];
-  const { open } = JSON.parse(run(node, [join(plugin, "guard.mjs"), "status"]));
+  const { open, accountDisable, online } = JSON.parse(
+    run(node, [join(plugin, "guard.mjs"), "status"]),
+  );
+  if (accountDisable?.cleanup)
+    throw Error("Check temporary gateway key cleanup in model-guard status");
+  if (online && accountDisable?.pending.some((job) => job.nextAt === -1))
+    throw Error("Wait for the account check before changing installation");
   if (open.some((i) => i.probe === "started" || [i.review, i.handoff].includes("reserved")))
     throw Error("Wait for the active investigation before changing installation");
   return open.filter((i) => i.ref && i.quarantine === "configured").map((i) => i.ref);
@@ -127,6 +134,19 @@ function uninstall() {
 }
 async function install(opts) {
   const previous = existsSync(settings) ? parsed(settings) : {};
+  if (opts["disable-confirmed"] && (opts.observe || opts["no-disable-confirmed"]))
+    throw Error(
+      "--disable-confirmed requires protection mode and conflicts with --no-disable-confirmed",
+    );
+  const retainedOptIn =
+    previous.disableConfirmed === true &&
+    previous.observeOnly === false &&
+    Number.isSafeInteger(previous.disableConfirmedSince) &&
+    previous.disableConfirmedSince > 0;
+  const disableConfirmed =
+    !opts.observe &&
+    !opts["no-disable-confirmed"] &&
+    (opts["disable-confirmed"] === true || retainedOptIn);
   const magpie = executable(opts.magpie || previous.magpie, "magpie");
   const python = executable(opts.python || previous.probe?.[0], "python3");
   run(python, ["-B", "-c", "import sys;sys.exit(sys.version_info < (3,10))"]);
@@ -218,6 +238,12 @@ async function install(opts) {
     );
     if (!result.verified) throw Error("Codex did not verify the hooks");
   }
+  cfg.disableConfirmed = disableConfirmed;
+  cfg.disableConfirmedSince = disableConfirmed
+    ? retainedOptIn
+      ? previous.disableConfirmedSince
+      : Date.now()
+    : null;
   save(settings, JSON.stringify(cfg, null, 2) + "\n");
   save(
     shim,
@@ -277,6 +303,8 @@ async function install(opts) {
     hooks,
     neon: cfg.neon,
     handoff: cfg.handoff,
+    disableConfirmed,
+    disableConfirmedSince: cfg.disableConfirmedSince,
     shim,
     settings,
   };
@@ -291,6 +319,8 @@ try {
     args,
     options: {
       observe: flag,
+      "disable-confirmed": flag,
+      "no-disable-confirmed": flag,
       arc: string,
       codex: string,
       magpie: string,
@@ -301,7 +331,7 @@ try {
   });
   if (!["install", "uninstall"].includes(action))
     throw Error(
-      "Use install [--observe] [--arc PATH --codex PATH [--neon DIR [--handoff]]] or uninstall",
+      "Use install [--observe | --disable-confirmed | --no-disable-confirmed] [--arc PATH --codex PATH [--neon DIR [--handoff]]] or uninstall",
     );
   console.log(JSON.stringify(action === "install" ? await install(values) : uninstall(), null, 2));
 } catch (error) {
